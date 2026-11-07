@@ -1,3 +1,4 @@
+import type { ApiConfiguration } from "@shared/api"
 import { toLegacyApiProvider } from "@/shared/model-catalog/provider-helpers"
 import { Empty } from "@/shared/proto/cline/common"
 import { CommitModelSelectionRequest } from "@/shared/proto/cline/models"
@@ -17,6 +18,22 @@ export async function commitModelSelection(
 	const providerId = parseProviderIdRequest(request.providerId)
 	const mode = parseModeRequest(request.mode)
 	const selection = toModelSelection(request, providerId)
+
+	// Parallel panel: pin ONLY the provider + model fields to the panel's
+	// overlay. The provider catalog (providers.json) stays global — selections
+	// made inside a parallel window must not switch models in other windows.
+	const panelId = (controller as { panelId?: string }).panelId
+	if (panelId) {
+		const { PanelConfigRegistry } = await import("@/sdk/panel-config")
+		const legacyProvider = toLegacyApiProvider(providerId.toString())
+		PanelConfigRegistry.setApiFields(panelId, {
+			[`${mode}ModeApiProvider`]: legacyProvider,
+			[getProviderModelIdKey(legacyProvider, mode)]: selection.modelId,
+		} as Partial<ApiConfiguration>)
+		await (controller as { postStateToWebview?: () => Promise<void> }).postStateToWebview?.()
+		return Empty.create()
+	}
+
 	const previousApiConfiguration = hasProviderCatalogStateController(controller)
 		? controller.stateManager.getApiConfiguration?.()
 		: undefined

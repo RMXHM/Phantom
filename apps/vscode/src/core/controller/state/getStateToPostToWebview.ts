@@ -31,12 +31,21 @@ export async function getStateToPostToWebview(controller: {
 	checkpointRestoreInput?: ExtensionState["checkpointRestoreInput"]
 	isRemoteConfigAvailable?: boolean
 	currentRemoteConfigRevision?: number
+	/** Set for parallel-panel controllers; merges that panel's ApiConfiguration overlay. */
+	panelId?: string
 }): Promise<ExtensionState> {
 	const stateManager = controller.stateManager
 
 	// Get API configuration from cache for immediate access
 	const onboardingModels = getClineOnboardingModels()
-	const apiConfiguration = stateManager.getApiConfiguration()
+	// Parallel panels must see their own merged configuration (panel overrides
+	// over global), never the raw shared snapshot — otherwise changing the
+	// model/provider in one window would show up in all of them.
+	const { PanelConfigRegistry } = await import("@/sdk/panel-config")
+	const globalApiConfiguration = stateManager.getApiConfiguration()
+	const apiConfiguration = controller.panelId
+		? PanelConfigRegistry.resolveApiConfiguration(controller.panelId, globalApiConfiguration)
+		: globalApiConfiguration
 	const lastShownAnnouncementId = stateManager.getGlobalStateKey("lastShownAnnouncementId")
 	const taskHistory = stateManager.getGlobalStateKey("taskHistory")
 	const autoApprovalSettings = stateManager.getGlobalSettingsKey("autoApprovalSettings")
@@ -113,6 +122,8 @@ export async function getStateToPostToWebview(controller: {
 	return {
 		version,
 		extensionVariant: getExtensionVariant(),
+		// Lets the webview attribute itself to a parallel window (undefined = sidebar).
+		panelId: controller.panelId,
 		apiConfiguration,
 		currentTaskItem,
 		clineMessages,

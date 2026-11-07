@@ -13,6 +13,7 @@ import type { ClineMessage, ExtensionState } from "@shared/ExtensionMessage"
 import type { ClineMessage as ProtoClineMessage } from "@shared/proto/cline/ui"
 import { convertClineMessageToProto } from "@shared/proto-conversions/cline-message"
 import { Logger } from "@shared/services/Logger"
+import type { Controller } from "@/core/controller"
 import type { MessageTranslatorState } from "./message-translator"
 import type { SessionEventListener } from "./sdk-message-coordinator"
 
@@ -33,6 +34,7 @@ import type { SessionEventListener } from "./sdk-message-coordinator"
 export class WebviewGrpcBridge {
 	/** Function to get the full ExtensionState from the controller */
 	private getStateFn?: () => Promise<import("@shared/ExtensionMessage").ExtensionState>
+	private controller?: Controller
 
 	constructor(_translatorState: MessageTranslatorState) {
 		// translatorState is kept as a constructor param for API compatibility
@@ -46,6 +48,16 @@ export class WebviewGrpcBridge {
 	 */
 	setGetStateFn(fn: () => Promise<import("@shared/ExtensionMessage").ExtensionState>): void {
 		this.getStateFn = fn
+	}
+
+	/**
+	 * Set the controller so state updates are delivered only to THIS webview's
+	 * subscribers (1:1 delivery). This is the panel isolation fix: without it,
+	 * state pushed via this bridge would fan out to ALL subscriber webviews,
+	 * leaking the source controller's taskId/chat state into other windows.
+	 */
+	setController(controller: Controller): void {
+		this.controller = controller
 	}
 
 	/**
@@ -113,7 +125,7 @@ export class WebviewGrpcBridge {
 				// Use the controller's getStateToPostToWebview() which
 				// includes messages, currentTaskItem, and task history
 				const state = await this.getStateFn()
-				await sendStateUpdate(state)
+				await sendStateUpdate(state, this.controller!)
 			} else {
 				// Fallback: build a minimal state without task data
 				const { getStateToPostToWebview } = await import("@core/controller/state/getStateToPostToWebview")
@@ -127,7 +139,7 @@ export class WebviewGrpcBridge {
 					foregroundCommandRunning: false,
 					backgroundCommandTaskId: undefined,
 				})
-				await sendStateUpdate(state)
+				await sendStateUpdate(state, this.controller!)
 			}
 		} catch (error) {
 			Logger.error("[WebviewGrpcBridge] Failed to push state update:", error)
@@ -141,7 +153,7 @@ export class WebviewGrpcBridge {
 	async pushStateUpdateFromController(getState: () => Promise<ExtensionState>): Promise<void> {
 		try {
 			const state = await getState()
-			await sendStateUpdate(state)
+			await sendStateUpdate(state, this.controller!)
 		} catch (error) {
 			Logger.error("[WebviewGrpcBridge] Failed to push state update from controller:", error)
 		}

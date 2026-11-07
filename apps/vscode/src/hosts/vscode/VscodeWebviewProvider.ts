@@ -20,30 +20,57 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 	public static readonly SIDEBAR_ID = ExtensionRegistryInfo.views.Sidebar
 
 	private webview?: vscode.WebviewView
+	/** Set when this provider backs a detached parallel task window (WebviewPanel). */
+	private panel?: vscode.WebviewPanel
+	/** Panel instance id for parallel task windows (set by ParallelPanelRegistry). */
+	private panelInstanceId?: string
 	private disposables: vscode.Disposable[] = []
 	private hasResolvedView = false
 
 	override getWebviewUrl(path: string) {
-		if (!this.webview) {
+		const host = this.panel?.webview ?? this.webview?.webview
+		if (!host) {
 			throw new Error("Webview not initialized")
 		}
-		const uri = this.webview.webview.asWebviewUri(vscode.Uri.file(path))
+		const uri = host.asWebviewUri(vscode.Uri.file(path))
 		return uri.toString()
 	}
 
 	override getCspSource() {
-		if (!this.webview) {
+		const host = this.panel?.webview ?? this.webview?.webview
+		if (!host) {
 			throw new Error("Webview not initialized")
 		}
-		return this.webview.webview.cspSource
+		return host.cspSource
 	}
 
 	override isVisible() {
+		if (this.panel) {
+			return true
+		}
 		return this.webview?.visible || false
 	}
 
 	public getWebview(): vscode.WebviewView | undefined {
 		return this.webview
+	}
+
+	public getPanel(): vscode.WebviewPanel | undefined {
+		return this.panel
+	}
+
+	/** Exposes the current disposables array so the panel registry can register
+	 * lifecycle listeners (selection/visibility) for parallel windows. */
+	public getDisposables(): vscode.Disposable[] {
+		return this.disposables
+	}
+
+	public setPanelInstanceId(panelInstanceId: string): void {
+		this.panelInstanceId = panelInstanceId
+	}
+
+	public getPanelId(): string | undefined {
+		return this.panelInstanceId
 	}
 
 	/**
@@ -129,6 +156,68 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 	}
 
 	/**
+	 * Initializes a detached parallel task window backed by a WebviewPanel.
+	 *
+	 * Unlike resolveWebviewView (sidebar), a WebviewPanel is not re-resolved by
+	 * VS Code, so all setup happens once here. This provider is constructed with
+	 * registerAsInstance=false so creating parallel windows never displaces the
+	 * primary sidebar singleton returned by WebviewProvider.getInstance().
+	 */
+	/**
+	 * Binds this provider's controller to a parallel panel instance id.
+	 *
+	 * MUST be called before resolveWebviewPanel(): the controller's panelId is
+	 * read when the webview's early gRPC requests (subscribeToState, config
+	 * reads/writes) arrive, and any request processed before the binding would
+	 * be attributed to the sidebar and touch the shared global StateManager.
+	 */
+	public bindControllerToPanel(panelId: string): void {
+		this.panelInstanceId = panelId
+		this.controller.panelId = panelId
+	}
+
+	public async resolveWebviewPanel(panel: vscode.WebviewPanel): Promise<void> {
+		this.disposeView()
+		this.panel = panel
+
+		panel.webview.options = {
+			// Allow scripts in the webview
+			enableScripts: true,
+			localResourceRoots: [vscode.Uri.file(HostProvider.get().extensionFsPath)],
+		}
+
+		panel.webview.html =
+			this.context.extensionMode === vscode.ExtensionMode.Development
+				? await this.getHMRHtmlContent()
+				: this.getHtmlContent()
+
+		// Sets up an event listener to listen for messages passed from the panel
+		// context and executes code based on the message that is received.
+		this.setWebviewMessageListener(panel.webview)
+		telemetryService.capturePanelOpened("parallel_panel_resolved")
+
+		panel.onDidDispose(
+			() => {
+				this.disposeView()
+			},
+			null,
+			this.disposables,
+		)
+
+		// A WebviewPanel is never re-resolved by VS Code, so this provider always
+		// represents a fresh parallel window: clear any task state unconditionally.
+		// The controller's panelId was already bound by bindControllerToPanel()
+		// before this method ran, so clearTask() and every subsequent read/write
+		// are scoped to this panel, not the sidebar.
+		await this.controller.clearTask()
+
+		// Safety re-assert (bindControllerToPanel() normally ran earlier).
+		this.controller.panelId = this.panelInstanceId
+
+		Logger.log("[VscodeWebviewProvider] Parallel webview panel resolved")
+	}
+
+	/**
 	 * Sets up an event listener to listen for messages passed from the webview context and
 	 * executes code based on the message that is received.
 	 *
@@ -168,12 +257,35 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 	 *
 	 * @param webview A reference to the extension webview
 	 */
+	/** Resolves once this panel-backed provider's controller has been bound to
+	 * its panel instance id. The binding normally happens in
+	 * ParallelPanelRegistry.openParallel() BEFORE resolveWebviewPanel(), so the
+	 * wait returns immediately; the loop only guards against a webview request
+	 * racing ahead of the assignment. Sidebar providers return immediately. */
+	private async waitForPanelBinding(): Promise<void> {
+		if (!this.panel || this.controller.panelId) {
+			return
+		}
+		const deadline = Date.now() + 2000
+		while (!this.controller.panelId && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 10))
+		}
+		if (!this.controller.panelId) {
+			Logger.warn("[VscodeWebviewProvider] Panel request arrived before controller was panel-bound")
+		}
+	}
+
 	async handleWebviewMessage(message: WebviewMessage) {
 		const postMessageToWebview = (response: ExtensionMessage) => this.postMessageToWebview(response)
 
 		switch (message.type) {
 			case "grpc_request": {
 				if (message.grpc_request) {
+					// Parallel panels must never execute a gRPC request under the
+					// sidebar's identity: wait for the controller's panel binding so
+					// panel-scoped reads/writes hit PanelConfigRegistry, not the
+					// shared global StateManager.
+					await this.waitForPanelBinding()
 					await handleGrpcRequest(this.controller, postMessageToWebview, message.grpc_request)
 				}
 				break
@@ -182,6 +294,13 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 				if (message.grpc_request_cancel) {
 					await handleGrpcRequestCancel(postMessageToWebview, message.grpc_request_cancel)
 				}
+				break
+			}
+			case "open_parallel_window": {
+				// A parallel task window opened from within a webview (header button).
+				// Delegated to the registry which owns parallel panel lifecycle.
+				const { ParallelPanelRegistry } = await import("@/hosts/vscode/ParallelPanelRegistry")
+				await ParallelPanelRegistry.openParallel(this)
 				break
 			}
 			default: {
@@ -197,6 +316,9 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 	 * @returns A thenable that resolves to a boolean indicating success, or undefined if the webview is not available
 	 */
 	private async postMessageToWebview(message: ExtensionMessage): Promise<boolean | undefined> {
+		if (this.panel) {
+			return this.panel.webview.postMessage(message)
+		}
 		return this.webview?.webview.postMessage(message)
 	}
 
@@ -215,6 +337,7 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 			}
 		}
 		this.webview = undefined
+		this.panel = undefined
 	}
 
 	override async dispose() {

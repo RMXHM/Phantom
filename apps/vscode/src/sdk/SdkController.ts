@@ -59,6 +59,7 @@ import { createProviderCatalog } from "./model-catalog/catalog"
 import type { Disposable, ProviderCatalog, ProviderConfigChange, ProviderConfigStore } from "./model-catalog/contracts"
 import { parseProviderId } from "./model-catalog/provider-id"
 import { createProviderConfigStore } from "./model-catalog/store"
+import { PanelConfigRegistry } from "./panel-config"
 import {
 	PROVIDER_FAILURE_ERROR_TYPE,
 	PROVIDER_FAILURE_PHASE,
@@ -275,6 +276,25 @@ export class Controller {
 		return this.remoteConfigRevision
 	}
 
+	/**
+	 * Set when this controller belongs to a parallel task window. Panel
+	 * controllers read/write their ApiConfiguration (and account pin) through
+	 * PanelConfigRegistry instead of the shared global StateManager, so panels
+	 * stay isolated from the sidebar and from each other. Undefined = sidebar.
+	 */
+	panelId?: string
+
+	/**
+	 * The ApiConfiguration this controller should use: the per-panel merged
+	 * view for parallel panels, the global snapshot for the sidebar. All
+	 * panel-scoped reads and writes must go through this instead of
+	 * `stateManager.getApiConfiguration()` directly.
+	 */
+	getEffectiveApiConfiguration(): ApiConfiguration {
+		const global = this.stateManager.getApiConfiguration()
+		return this.panelId ? PanelConfigRegistry.resolveApiConfiguration(this.panelId, global) : global
+	}
+
 	constructor(readonly context: ClineExtensionContext) {
 		// StateManager must be initialized before creating the Controller
 		this.stateManager = StateManager.get()
@@ -351,6 +371,9 @@ export class Controller {
 			stateManager: this.stateManager,
 			emitHookMessage: (msg) => this.messages.emitHookMessage(msg),
 			onConsecutiveMistakeLimitReached: (context) => this.interactions.handleConsecutiveMistakeLimitReached(context),
+			// Read at build() time, not here: panelId is assigned after
+			// construction when the provider resolves a parallel window.
+			getPanelId: () => this.panelId,
 		})
 		this.diffEdits = new SdkDiffEditCoordinator({
 			getCwd: () => this.getWorkspaceRoot(),
@@ -673,6 +696,7 @@ export class Controller {
 		// Wire the bridge to the controller's getStateToPostToWebview()
 		// so state updates include messages, currentTaskItem, and task history
 		this.grpcBridge.setGetStateFn(() => this.getStateToPostToWebview())
+		this.grpcBridge.setController(this)
 
 		// Register the bridge as a session event listener
 		this.onSessionEvent(this.grpcBridge.createListener())
@@ -1919,8 +1943,8 @@ export class Controller {
 		await this.postStateToWebview()
 	}
 
-	async handleAuthCallback(customToken: string, provider: string | null = null): Promise<void> {
-		await this.authService.handleAuthCallback(customToken, provider ?? "cline")
+	async handleAuthCallback(customToken: string, provider: string | null = null, state?: string | null): Promise<void> {
+		await this.authService.handleAuthCallback(customToken, provider ?? "cline", state ?? undefined)
 		// Fetch remote config immediately after login so enterprise policies
 		// (provider lockdown, MCP servers, OTel, etc.) are applied right away.
 		await this.refreshRemoteConfig()
@@ -2209,7 +2233,9 @@ export class Controller {
 		// Import dynamically to avoid circular deps
 		const { sendStateUpdate } = await import("@core/controller/state/subscribeToState")
 		const state = await this.getStateToPostToWebview()
-		await sendStateUpdate(state)
+		// The source panel is forwarded so subscribers bound to OTHER panels can
+		// re-merge their own ApiConfiguration instead of receiving this panel's.
+		await sendStateUpdate(state, this)
 	}
 
 	/**
@@ -2239,6 +2265,9 @@ export class Controller {
 				foregroundCommandRunning: this.foregroundCommands.isRunning,
 				isRemoteConfigAvailable: this.isRemoteConfigAvailable,
 				currentRemoteConfigRevision: this.currentRemoteConfigRevision,
+				// Parallel panels must see their own merged ApiConfiguration, not
+				// the shared global snapshot. Undefined for the sidebar.
+				panelId: this.panelId,
 				// Without this the webview always receives workspaceRoots: [] on the
 				// SDK path (classic Controller exposes a public workspaceManager;
 				// SdkController builds one lazily). The task-header working-directory

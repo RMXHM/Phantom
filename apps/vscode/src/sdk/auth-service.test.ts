@@ -12,6 +12,7 @@ import path from "node:path"
 import { getValidClineCredentials, type ITelemetryService, type OAuthCredentials } from "@cline/core"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AuthService, type ClineAuthInfo, LogoutReason } from "./auth-service"
+import { ReauthRequiredError } from "./errors/reauth-required"
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -248,6 +249,23 @@ describe("AuthService", () => {
 		mockLastUsedProvider = undefined
 		vi.clearAllMocks()
 	})
+
+	// Seed an active cline session (user-123 by default) and persist it to the
+	// in-memory providers.json store so snapshot/switch assertions can inspect it.
+	function seedActiveSession(overrides?: Partial<ClineAuthInfo>): void {
+		const authInfo = createTestAuthInfo(overrides)
+		testAccess(authService)._clineAuthInfo = authInfo
+		testAccess(authService)._authenticated = true
+		mockProviderSettings.set("cline", {
+			provider: "cline",
+			auth: {
+				accessToken: authInfo.idToken,
+				refreshToken: authInfo.refreshToken,
+				expiresAt: (authInfo.expiresAt ?? 0) * 1000,
+				accountId: authInfo.userInfo.id,
+			},
+		})
+	}
 
 	describe("singleton pattern", () => {
 		it("returns the same instance on multiple calls", () => {
@@ -498,6 +516,127 @@ describe("AuthService", () => {
 			await new Promise((resolve) => setTimeout(resolve, 0))
 			await new Promise((resolve) => setTimeout(resolve, 0))
 			expect(mockGlobalState.get("welcomeViewCompleted")).toBeUndefined()
+		})
+	})
+
+	describe("createAuthRequest() intent routing (Quick Account Switcher)", () => {
+		it("routing an add-new-account login into isolated storage leaves the active session untouched", async () => {
+			seedActiveSession({}) // active = user-123
+
+			mockLoginClineOAuth.mockImplementationOnce(async ({ callbacks }) => {
+				callbacks.onAuth({ url: "https://example.com/device?user_code=ABCD-EFGH", instructions: "Enter this code" })
+				return createTestOAuthCredentials() // oauth@example.com / acct-456
+			})
+
+			await authService.loginNewAccount()
+
+			// The new account is stored in its own isolated slot…
+			expect(mockProviderSettings.has("saved-account-acct-456")).toBe(true)
+			// …and the active session is unchanged (same identity, same cached creds).
+			expect(testAccess(authService)._clineAuthInfo?.userInfo.id).toBe("user-123")
+			const activeStored = mockProviderSettings.get("cline") as { auth?: { accessToken?: string } }
+			expect(activeStored.auth?.accessToken).toBe("test-access-token")
+			// The outgoing session was snapshotted so it is not lost either.
+			expect(mockProviderSettings.has("saved-account-user-123")).toBe(true)
+		})
+
+		it("rejects a second concurrent login while one is already in flight", async () => {
+			let releaseLogin!: (credentials: OAuthCredentials) => void
+			const loginHeld = new Promise<OAuthCredentials>((resolve) => {
+				releaseLogin = resolve
+			})
+			mockLoginClineOAuth.mockImplementationOnce(async ({ callbacks }) => {
+				callbacks.onAuth({ url: "https://example.com/device", instructions: "Enter this code" })
+				return loginHeld
+			})
+
+			await authService.createAuthRequest()
+
+			await expect(authService.createAuthRequest()).rejects.toThrow("already in progress")
+			releaseLogin(createTestOAuthCredentials())
+		})
+	})
+
+	describe("switchToSavedAccount() — hardened switching", () => {
+		function seedSavedAccount(
+			accountId: string,
+			creds: { accessToken: string; refreshToken: string },
+			needsReauth?: boolean,
+		): void {
+			mockProviderSettings.set(`saved-account-${accountId}`, {
+				provider: `saved-account-${accountId}`,
+				auth: {
+					accessToken: creds.accessToken,
+					refreshToken: creds.refreshToken,
+					expiresAt: Date.now() + 3_600_000,
+					accountId,
+					metadata: {
+						savedAccount: {
+							label: "Work",
+							email: "work@example.com",
+							provider: "cline",
+							...(needsReauth !== undefined ? { needsReauth } : {}),
+						},
+					},
+				},
+			})
+		}
+
+		it("flags the account needs-reauth and leaves the active session intact when credentials are rejected", async () => {
+			// Active session is a different user.
+			seedActiveSession({ userInfo: { ...createTestAuthInfo().userInfo, id: "user-123" } })
+			seedSavedAccount("acct-456", { accessToken: "stale-access", refreshToken: "revoked-refresh" })
+
+			// SDK reports the refresh is invalid → null credentials.
+			vi.mocked(getValidClineCredentials).mockResolvedValue(null)
+
+			const switchError = await authService.switchToSavedAccount("acct-456").catch((err) => err)
+			expect(switchError).toBeInstanceOf(ReauthRequiredError)
+			expect(switchError.message.toLowerCase()).toContain("re-auth")
+
+			// The account is flagged but kept in the switcher.
+			const flagged = mockProviderSettings.get("saved-account-acct-456") as {
+				auth?: { metadata?: { savedAccount?: { needsReauth?: boolean } } }
+			}
+			expect(flagged.auth?.metadata?.savedAccount?.needsReauth).toBe(true)
+
+			// The active session was NOT swapped.
+			expect(testAccess(authService)._clineAuthInfo?.userInfo.id).toBe("user-123")
+			const activeStored = mockProviderSettings.get("cline") as { auth?: { accessToken?: string } }
+			expect(activeStored.auth?.accessToken).toBe("test-access-token")
+		})
+
+		it("swaps the active session to the validated credentials and clears the flag", async () => {
+			seedActiveSession({})
+			seedSavedAccount("acct-456", { accessToken: "stale-access", refreshToken: "stale-refresh" }, true)
+
+			// SDK refreshes and returns fresh credentials for the target account.
+			vi.mocked(getValidClineCredentials).mockResolvedValue({
+				access: "fresh-access-token",
+				refresh: "fresh-refresh-token",
+				expires: Date.now() + 3_600_000,
+				accountId: "acct-456",
+			})
+
+			await authService.switchToSavedAccount("acct-456")
+
+			// Active session now reflects the target account with validated tokens.
+			expect(testAccess(authService)._clineAuthInfo?.userInfo.id).toBe("acct-456")
+			const activeStored = mockProviderSettings.get("cline") as { auth?: { accessToken?: string; refreshToken?: string } }
+			// writeClineCredentials prefixes the persisted access token with workos:.
+			expect(activeStored.auth?.accessToken).toBe("workos:fresh-access-token")
+			expect(activeStored.auth?.refreshToken).toBe("fresh-refresh-token")
+
+			// The snapshot's credentials were refreshed and the reauth flag cleared.
+			const snapshot = mockProviderSettings.get("saved-account-acct-456") as {
+				auth?: {
+					accessToken?: string
+					metadata?: { savedAccount?: { needsReauth?: boolean; lastSwitchedAtMs?: number } }
+				}
+			}
+			expect(snapshot.auth?.accessToken).toBe("fresh-access-token")
+			expect(snapshot.auth?.metadata?.savedAccount?.needsReauth).toBe(false)
+			expect(snapshot.auth?.metadata?.savedAccount?.lastSwitchedAtMs).toBeDefined()
 		})
 	})
 

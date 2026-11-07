@@ -28,7 +28,7 @@ const fsMock = () => ({ ...fsMockNamespace, default: fsMockNamespace })
 mock.module("fs", fsMock)
 mock.module("node:fs", fsMock)
 
-import { getShell, getShellForProfile } from "@utils/shell"
+import { getClineTaskShell, getShell, getShellForProfile } from "@utils/shell"
 
 describe("Shell Detection Tests", () => {
 	let originalPlatform: string
@@ -412,6 +412,51 @@ describe("Shell Detection Tests", () => {
 			delete process.env.SHELL
 
 			expect(getShell()).to.equal("/bin/bash")
+		})
+	})
+
+	// --------------------------------------------------------------------------
+	// getClineTaskShell() — Cline extension task shell override
+	// --------------------------------------------------------------------------
+	describe("getClineTaskShell", () => {
+		it("returns the configured cline.terminal.shellPath on POSIX platforms", () => {
+			Object.defineProperty(process, "platform", { value: "linux" })
+			vscode.workspace.getConfiguration = () =>
+				({ get: (key: string) => (key === "terminal.shellPath" ? "/bin/bash" : undefined) }) as any
+
+			expect(getClineTaskShell()).to.equal("/bin/bash")
+		})
+
+		it("delegates to undefined when the host cannot report a value", () => {
+			Object.defineProperty(process, "platform", { value: "linux" })
+			vscode.workspace.getConfiguration = () => ({ get: () => undefined }) as any
+
+			expect(getClineTaskShell()).to.equal(undefined)
+		})
+
+		it("returns undefined on Windows so a POSIX path is never forced", () => {
+			Object.defineProperty(process, "platform", { value: "win32" })
+			vscode.workspace.getConfiguration = () =>
+				({ get: (key: string) => (key === "terminal.shellPath" ? "/bin/bash" : undefined) }) as any
+
+			expect(getClineTaskShell()).to.equal(undefined)
+		})
+
+		it("returns undefined when the setting is empty or whitespace", () => {
+			Object.defineProperty(process, "platform", { value: "linux" })
+			vscode.workspace.getConfiguration = () =>
+				({ get: (key: string) => (key === "terminal.shellPath" ? "   " : undefined) }) as any
+
+			expect(getClineTaskShell()).to.equal(undefined)
+		})
+
+		it("handles a missing VS Code host gracefully", () => {
+			Object.defineProperty(process, "platform", { value: "linux" })
+			vscode.workspace.getConfiguration = () => {
+				throw new Error("No extension host")
+			}
+
+			expect(getClineTaskShell()).to.equal(undefined)
 		})
 	})
 })

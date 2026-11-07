@@ -57,6 +57,23 @@ service AccountService {
   // Submits a spend limit increase request to the user's org admin.
   // Called when the user hits a SPEND_LIMIT_EXCEEDED (429) error and clicks "Request Increase".
   rpc submitLimitIncreaseRequest(EmptyRequest) returns (SubmitLimitIncreaseResponse);
+
+  // Quick Account Switcher: list all saved accounts
+  rpc listSavedAccounts(EmptyRequest) returns (ListSavedAccountsResponse);
+
+  // Quick Account Switcher: snapshot the currently active credentials as a saved account
+  rpc addSavedAccount(AddSavedAccountRequest) returns (ListSavedAccountsResponse);
+
+  // Quick Account Switcher: switch the active credentials to a saved account
+  rpc switchSavedAccount(SwitchSavedAccountRequest) returns (Empty);
+
+  // Quick Account Switcher: remove a saved account from the store
+  rpc removeSavedAccount(RemoveSavedAccountRequest) returns (ListSavedAccountsResponse);
+
+  // Quick Account Switcher: start an "add new account" OAuth login that
+  // snapshots the outgoing session and routes the new tokens into the
+  // switcher instead of overwriting the active session.
+  rpc loginNewAccount(EmptyRequest) returns (String);
 }
 
 message AuthStateChangedRequest {
@@ -155,4 +172,42 @@ message OrganizationUsageTransaction {
   int32 total_tokens = 11;
   string user_id = 12;
   string operation = 13;
+}
+
+// ---------------------------------------------------------------------------
+// Quick Account Switcher
+// ---------------------------------------------------------------------------
+
+// A saved account snapshot. For "cline" provider accounts the snapshot holds
+// the full OAuth credential set (access/refresh token, expiry, account id).
+// For API-key based providers (openrouter, requesty, hicap, ...) it holds the
+// API key and the apiConfiguration field name it belongs to.
+message SavedAccount {
+  string id = 1; // stable unique id (uuid)
+  string label = 2; // user-visible name (e.g. "work@example.com")
+  string email = 3; // account email when known
+  string provider = 4; // provider discriminator ("cline", "openrouter", ...)
+  bool active = 5; // whether this snapshot's credentials are currently active
+  string api_key = 6; // API key for key-based providers (empty for cline)
+  string api_key_field = 7; // apiConfiguration field for key-based providers (e.g. "openRouterApiKey")
+  bool needs_reauth = 8; // the stored credentials were rejected; the account needs a fresh sign-in
+}
+
+message ListSavedAccountsResponse {
+  repeated SavedAccount accounts = 1;
+}
+
+message AddSavedAccountRequest {
+  Metadata metadata = 1;
+  string label = 2; // optional user-provided label; falls back to email/uid
+}
+
+message SwitchSavedAccountRequest {
+  Metadata metadata = 1;
+  string account_id = 2;
+}
+
+message RemoveSavedAccountRequest {
+  Metadata metadata = 1;
+  string account_id = 2;
 }

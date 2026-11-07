@@ -1,3 +1,4 @@
+import type { ApiConfiguration } from "@shared/api"
 import { Empty } from "@shared/proto/cline/common"
 import type { UpdateApiConfigurationRequest } from "@shared/proto/cline/models"
 import { convertProtoToApiProvider } from "@shared/proto-conversions/models/api-configuration-conversion"
@@ -133,6 +134,31 @@ export async function updateApiConfigurationProto(
 		}
 
 		const previousApiConfiguration = controller.stateManager.getApiConfiguration()
+
+		// Parallel panel: diff the normalized config against the panel's
+		// EFFECTIVE configuration and pin only changed fields to the panel
+		// overlay, so the shared global store is never mutated by this window.
+		if (controller.panelId) {
+			const { PanelConfigRegistry } = await import("@/sdk/panel-config")
+			const previousEffective = controller.getEffectiveApiConfiguration()
+			const normalizedForPanel = normalizeProviderSwitchModel(
+				controller.getProviderConfigStore(),
+				previousEffective,
+				convertedApiConfigurationFromProto,
+			)
+			PanelConfigRegistry.setChangedFields(controller.panelId, previousEffective, normalizedForPanel as ApiConfiguration)
+
+			// Update the task's API handler from the panel's effective config
+			if (controller.task) {
+				const currentMode = controller.stateManager.getGlobalSettingsKey("mode")
+				const modelId = resolveActiveModelIdFromApiConfiguration(controller.getEffectiveApiConfiguration(), currentMode)
+				controller.task.api = createTaskApiModelShim(modelId)
+			}
+
+			await controller.postStateToWebview()
+			return Empty.create()
+		}
+
 		const normalizedApiConfiguration = normalizeProviderSwitchModel(
 			controller.getProviderConfigStore(),
 			previousApiConfiguration,

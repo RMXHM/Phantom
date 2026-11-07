@@ -67,7 +67,8 @@ export class SharedUriHandler {
 
 					const token = query.get("refreshToken") || query.get("idToken") || query.get("code")
 					if (token) {
-						await visibleWebview.controller.handleAuthCallback(token, provider)
+						const state = query.get("state")
+						await visibleWebview.controller.handleAuthCallback(token, provider, state)
 						return true
 					}
 					Logger.warn("SharedUriHandler: Missing idToken parameter for auth callback")

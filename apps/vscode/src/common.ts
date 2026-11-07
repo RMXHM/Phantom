@@ -10,6 +10,7 @@ import { HookDiscoveryCache } from "./core/hooks/HookDiscoveryCache"
 import { HookProcessRegistry } from "./core/hooks/HookProcessRegistry"
 import { StateManager } from "./core/storage/StateManager"
 import { AgentConfigLoader } from "./core/task/tools/subagent/AgentConfigLoader"
+import { ParallelPanelRegistry } from "./hosts/vscode/ParallelPanelRegistry"
 import { ExtensionRegistryInfo } from "./registry"
 import { registerVsCodeLmHandler } from "./sdk/vscode-lm/register-vscode-lm"
 import { ErrorService } from "./services/error"
@@ -173,6 +174,7 @@ export async function tearDown(): Promise<void> {
 		featureFlagsService.dispose()
 		// Dispose all webview instances
 		await WebviewProvider.disposeAllInstances()
+		await ParallelPanelRegistry.disposeAll()
 		syncWorker().dispose()
 		clearOnboardingModelsCache()
 

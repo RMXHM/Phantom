@@ -469,3 +469,39 @@ export function getShell(): string {
 	// 4. Fall back to a POSIX shell - This is the behavior of our old shell detection method.
 	return SHELL_PATHS.FALLBACK
 }
+
+// -----------------------------------------------------
+// 6) Cline Extension Task Shell
+// -----------------------------------------------------
+
+/**
+ * The shell Cline forces for the terminals it creates for its own tasks,
+ * read from the `cline.terminal.shellPath` setting.
+ *
+ * - Returns `undefined` when the setting is unset / empty, when the extension
+ *   context is unavailable (e.g. unit tests running without a VSCode host),
+ *   or on Windows where a POSIX `/bin/bash` path does not natively exist
+ *   (users pinning a bash on Windows should instead select a terminal profile
+ *   such as "Git Bash" or "WSL Bash", which already carry a valid path).
+ * - Only affects terminals created by this extension. It deliberately does
+ *   NOT touch `terminal.integrated.defaultProfile.*` or any of the user's
+ *   personal terminal settings, so manually opened terminals are unaffected.
+ */
+export function getClineTaskShell(): string | undefined {
+	if (process.platform === "win32") {
+		// /bin/bash does not exist on the Windows host. Keep existing behavior
+		// (inherit the configured/default profile) instead of launching a
+		// non-existent shell. Windows users can still force a bash via the
+		// terminal profile selection (e.g. Git Bash / WSL Bash).
+		return undefined
+	}
+	try {
+		const config = vscode.workspace.getConfiguration("cline")
+		const shellPath = config.get<string | null>("terminal.shellPath")
+		const trimmed = shellPath?.trim() ?? ""
+		return trimmed === "" ? undefined : trimmed
+	} catch {
+		// No VSCode host available (e.g. unit tests) — fall back to default behavior.
+		return undefined
+	}
+}

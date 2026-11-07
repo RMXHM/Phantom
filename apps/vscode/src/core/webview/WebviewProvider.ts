@@ -12,8 +12,18 @@ export abstract class WebviewProvider {
 	private static instance: WebviewProvider | null = null
 	controller: Controller
 
-	constructor(readonly context: ClineExtensionContext) {
-		WebviewProvider.instance = this
+	constructor(
+		readonly context: ClineExtensionContext,
+		/**
+		 * When true (default) this instance becomes the process-wide singleton
+		 * that WebviewProvider.getInstance() returns. Parallel task windows pass
+		 * false so spawning them does not displace the primary sidebar instance.
+		 */
+		private readonly registerAsInstance: boolean = true,
+	) {
+		if (registerAsInstance) {
+			WebviewProvider.instance = this
+		}
 
 		// Create controller with cache service
 		this.controller = new Controller(context)
@@ -21,7 +31,9 @@ export abstract class WebviewProvider {
 
 	async dispose() {
 		await this.controller.dispose()
-		WebviewProvider.instance = null
+		if (this.registerAsInstance && WebviewProvider.instance === this) {
+			WebviewProvider.instance = null
+		}
 	}
 
 	public static getInstance(): WebviewProvider {

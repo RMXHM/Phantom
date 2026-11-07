@@ -13,6 +13,7 @@ import { AccountServiceClient } from "@/services/grpc-client"
 import ViewHeader from "../common/ViewHeader"
 import VSCodeButtonLink from "../common/VSCodeButtonLink"
 import { updateSetting } from "../settings/utils/settingsHandlers"
+import { AccountSwitcher } from "./AccountSwitcher"
 import { AccountWelcomeView } from "./AccountWelcomeView"
 import { ClinePassCard } from "./ClinePassCard"
 import { CreditBalance } from "./CreditBalance"
@@ -319,6 +320,9 @@ const ClineAccountView = ({ clineUser, userOrganizations, activeOrganization, cl
 							{displayName && <h2 className="text-foreground m-0 text-lg font-medium">{displayName}</h2>}
 
 							{email && <div className="text-sm text-description">{email}</div>}
+
+							{/* Quick Account Switcher: swap between saved accounts without logging out */}
+							<AccountSwitcher disabled={isLockedByRemoteConfig} />
 
 							<div className="flex gap-2 items-center mt-1">
 								<Tooltip>

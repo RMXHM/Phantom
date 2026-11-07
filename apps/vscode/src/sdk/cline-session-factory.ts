@@ -76,6 +76,20 @@ export interface SessionConfigInput {
 	workspaceRoot?: string
 	/** Current mode (act/plan) */
 	mode?: Mode
+	/**
+	 * Parallel-panel isolation: the panel's merged ApiConfiguration (overlay
+	 * over global). When present it replaces the StateManager.get() singleton
+	 * read below, so a panel's model/provider/API key choices never come from —
+	 * nor leak into — the shared configuration.
+	 */
+	apiConfigurationOverride?: ApiConfiguration
+	/**
+	 * Parallel-panel isolation: the pinned saved account's Cline access token.
+	 * When the resolved provider is "cline", this token is used for the session
+	 * instead of the global AuthService credential, so two panels bound to two
+	 * accounts can run concurrently without touching the active session.
+	 */
+	clineAuthTokenOverride?: string
 }
 
 /** Active session state tracked by the factory */
@@ -790,7 +804,14 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 
 	try {
 		const stateManager = StateManager.get()
-		apiConfig = stateManager.getApiConfiguration()
+		apiConfig = input.apiConfigurationOverride ?? stateManager.getApiConfiguration()
+		// Parallel-panel account pin: inject the pinned saved account's Cline
+		// token so the session authenticates as that account WITHOUT touching
+		// the global AuthService session. resolveApiKey() reads clineApiKey from
+		// this config for the "cline"/"cline-pass" providers.
+		if (input.clineAuthTokenOverride && apiConfig) {
+			apiConfig = { ...apiConfig, clineApiKey: input.clineAuthTokenOverride }
+		}
 
 		// Resolve the provider for the current mode. State written by older
 		// builds or other hosts may carry SDK catalog spellings (e.g.

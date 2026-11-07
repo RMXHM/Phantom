@@ -1,6 +1,6 @@
 import { Empty } from "@shared/proto/cline/common"
 import { convertProtoToApiProvider } from "@shared/proto-conversions/models/api-configuration-conversion"
-import { ApiHandlerOptions, ApiProvider } from "@/shared/api"
+import { ApiConfiguration, ApiHandlerOptions, ApiProvider } from "@/shared/api"
 import { UpdateApiConfigurationRequestNew } from "@/shared/proto/index.cline"
 import { Logger } from "@/shared/services/Logger"
 import { Secrets } from "@/shared/storage/state-keys"
@@ -134,6 +134,38 @@ export async function updateApiConfiguration(controller: Controller, request: Up
 		}
 
 		// Update storage using batch methods
+		if (controller.panelId) {
+			// Parallel panel: write into the panel's configuration overlay instead
+			// of the shared global store, so no other window sees this change.
+			// Secrets (API keys) are explicit values; options go through the
+			// provider-switch normalizer against the panel's EFFECTIVE config,
+			// and only fields that actually changed are pinned to the panel.
+			const { PanelConfigRegistry } = await import("@/sdk/panel-config")
+			if (Object.keys(secrets).length > 0) {
+				PanelConfigRegistry.setApiFields(controller.panelId, secrets as Partial<ApiConfiguration>)
+			}
+			if (Object.keys(options).length > 0) {
+				const previousEffective = controller.getEffectiveApiConfiguration()
+				const normalized = normalizeProviderSwitchModel(
+					controller.getProviderConfigStore(),
+					previousEffective,
+					options as Partial<ApiConfiguration>,
+				)
+				PanelConfigRegistry.setChangedFields(controller.panelId, previousEffective, normalized as ApiConfiguration)
+			}
+
+			// Update the task's API model shim from the panel's effective config
+			if (controller.task) {
+				const currentMode = controller.stateManager.getGlobalSettingsKey("mode")
+				const modelId = resolveActiveModelIdFromApiConfiguration(controller.getEffectiveApiConfiguration(), currentMode)
+				controller.task.api = createTaskApiModelShim(modelId)
+			}
+
+			// Post updated state to THIS panel's webview only
+			await controller.postStateToWebview()
+			return Empty.create()
+		}
+
 		if (Object.keys(secrets).length > 0) {
 			controller.stateManager.setSecretsBatch(secrets)
 		}

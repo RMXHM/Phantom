@@ -1,5 +1,5 @@
 import { arePathsEqual } from "@utils/path"
-import { getShell, getShellForProfile } from "@utils/shell"
+import { getClineTaskShell, getShell, getShellForProfile } from "@utils/shell"
 import pWaitFor from "p-wait-for"
 import * as vscode from "vscode"
 import {
@@ -83,10 +83,12 @@ export class VscodeTerminalManager {
 
 	/**
 	 * Resolve a terminal's stored shellPath to an effective path.
-	 * Terminals created with the "default" profile have shellPath=undefined;
-	 * this resolves that to the actual default shell (e.g. /bin/zsh on macOS)
+	 * Terminals created with the "default" profile now carry the Cline task
+	 * shell (cline.terminal.shellPath, default /bin/bash); older pooled
+	 * terminals created before that setting existed have shellPath=undefined,
+	 * which this resolves to the actual default shell (e.g. /bin/zsh on macOS)
 	 * so we can compare apples-to-apples when deciding whether a terminal
-	 * is compatible with the current profile setting.
+	 * is compatible with the current profile/shell setting.
 	 */
 	private static effectiveShellPath(shellPath: string | undefined): string {
 		return shellPath ?? getShell()
@@ -326,7 +328,7 @@ export class VscodeTerminalManager {
 		// selecting a terminal for this acquisition.
 		TerminalRegistry.disposeTerminalsPendingCleanup()
 		const terminals = TerminalRegistry.getAllTerminals()
-		const expectedShellPath = profileId !== "default" ? getShellForProfile(profileId) : undefined
+		const expectedShellPath = profileId !== "default" ? getShellForProfile(profileId) : getClineTaskShell()
 		// Resolve effective shell for comparison (so "default" and "zsh" match on macOS)
 		const effectiveExpected = VscodeTerminalManager.effectiveShellPath(expectedShellPath)
 

@@ -1,5 +1,5 @@
 export interface WebviewMessage {
-	type: "grpc_request" | "grpc_request_cancel"
+	type: "grpc_request" | "grpc_request_cancel" | "open_parallel_window"
 	grpc_request?: GrpcRequest
 	grpc_request_cancel?: GrpcCancel
 }

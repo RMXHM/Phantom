@@ -39,7 +39,19 @@ import { CLINE_API_ENDPOINT } from "@/shared/cline/api"
 import { fetch, getAxiosSettings } from "@/shared/net"
 import { Logger } from "@/shared/services/Logger"
 import { openExternal } from "@/utils/env"
+import { ReauthRequiredError } from "./errors/reauth-required"
+import { type ClineLoginIntent, type ClineLoginIntentKind, isLoginIntentFresh, newLoginNonce } from "./login-intent"
 import { getProviderSettingsManager } from "./provider-migration"
+import {
+	deterministicIdForProviderKey,
+	getSavedAccount,
+	listSavedAccounts,
+	removeSavedAccount,
+	type SavedAccountSnapshot,
+	saveSavedAccount,
+	snapshotCurrentClineAccount,
+	updateSavedAccountMetadata,
+} from "./saved-accounts"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -247,6 +259,22 @@ export class AuthService {
 	private _refreshPromise: Promise<string | undefined> | null = null
 	private _telemetry?: ITelemetryService
 
+	// ---- Login intent tracking (Quick Account Switcher) ----
+	/** Why the currently in-flight (or most recent) Cline OAuth login started. */
+	private _pendingLoginIntent: ClineLoginIntent | null = null
+	/** Guards against more than one browser login being in flight at once. */
+	private _loginInFlight = false
+	/** Resolved when the in-flight login continuation fully settles. */
+	private _loginCompletion: Promise<void> | null = null
+	private _resolveLoginCompletion: (() => void) | null = null
+	/**
+	 * Cline sessions whose snapshot was deferred because a real email address
+	 * was not yet resolved (e.g. the profile API was unreachable at login).
+	 * Flushed by {@link flushDeferredSnapshots} once the profile returns so a
+	 * raw `usr-…` id is never persisted as the account label.
+	 */
+	private _deferredSnapshots: ClineAuthInfo[] = []
+
 	private constructor() {}
 
 	/**
@@ -339,6 +367,66 @@ export class AuthService {
 			accountId: authInfo.userInfo.id || undefined,
 			email: authInfo.userInfo.email || undefined,
 			metadata: authInfo.startedAt ? { sessionStartedAtMs: authInfo.startedAt } : undefined,
+		}
+	}
+
+	/**
+	 * Snapshots an active Cline session, deferring the write until a real email
+	 * address is resolved so a raw `usr-…` id is never persisted as the account
+	 * label. When no email is available yet, the snapshot is queued and later
+	 * flushed by {@link flushDeferredSnapshots}.
+	 */
+	private snapshotWithProfile(info: ClineAuthInfo, label?: string): SavedAccountSnapshot | null {
+		if (!info.idToken || !info.userInfo?.id) {
+			return null
+		}
+		if (info.userInfo.email?.trim()) {
+			return snapshotCurrentClineAccount(info, label)
+		}
+		this._deferredSnapshots.push(info)
+		return null
+	}
+
+	/**
+	 * Attempts to resolve an email for every deferred snapshot and, on success,
+	 * writes it with the real profile label instead of a raw user id. Idempotent:
+	 * unresolved snapshots are kept for a later flush (next restore/switch/refresh).
+	 */
+	private async flushDeferredSnapshots(): Promise<void> {
+		if (this._deferredSnapshots.length === 0) {
+			return
+		}
+		const stillPending: ClineAuthInfo[] = []
+		for (const pending of this._deferredSnapshots) {
+			if (!pending.idToken || !pending.userInfo?.id) {
+				continue
+			}
+			const userInfo = await this.fetchUserInfoFromApi(pending.idToken)
+			if (userInfo && userInfo.email?.trim()) {
+				snapshotCurrentClineAccount({ ...pending, userInfo })
+			} else {
+				stillPending.push(pending)
+			}
+		}
+		this._deferredSnapshots = stillPending
+	}
+
+	/**
+	 * Retroactively repairs a saved Cline account whose stored label is a raw
+	 * `usr-…` id (written before the profile email was available) by replacing
+	 * it with the freshly resolved email. This heals already-corrupted data.
+	 */
+	private repairClineSnapshotLabel(accountId: string, email: string): void {
+		if (!accountId || !email?.trim()) {
+			return
+		}
+		const existing = getSavedAccount(accountId)
+		if (!existing || existing.provider !== "cline") {
+			return
+		}
+		const labelIsRawId = /^usr-/.test(existing.label) && !existing.label.includes("@")
+		if (labelIsRawId || !existing.email || existing.label === "Cline account") {
+			updateSavedAccountMetadata(accountId, { label: email, email })
 		}
 	}
 
@@ -548,10 +636,19 @@ export class AuthService {
 	/**
 	 * Initiate Cline OAuth login.
 	 * Uses SDK's loginClineOAuth() which spawns a local callback server.
-	 * Persists credentials to providers.json.
+	 *
+	 * When `intent === "add-new-account"` the resulting tokens are routed into
+	 * an isolated saved-account-* slot and the active session is left untouched.
+	 *
+	 * @param options Either a legacy boolean (`strict`) or an options object.
+	 * @returns A message (device-code instructions or login URL) for the webview.
 	 */
-	async createAuthRequest(strict = false): Promise<String> {
-		// In strict mode, don't open a new auth window if already authenticated
+	async createAuthRequest(options: boolean | { strict?: boolean; intent?: ClineLoginIntentKind } = {}): Promise<String> {
+		const opts = typeof options === "boolean" ? { strict: options } : options
+		const strict = opts.strict ?? false
+		const intentKind = opts.intent ?? "default"
+
+		// In strict mode, don't open a new auth window if already authenticated.
 		if (strict && this._authenticated) {
 			await this.sendAuthStatusUpdate()
 			const { String: ProtoString } = await import("@shared/proto/cline/common")
@@ -566,12 +663,40 @@ export class AuthService {
 			return this.createMockAuthRequest()
 		}
 
+		// Only one browser login may be in flight at a time so intents don't
+		// interleave and clobber each other's routing decisions.
+		if (this._loginInFlight) {
+			throw new Error("A sign-in is already in progress. Complete or cancel it before starting another.")
+		}
+		this._loginInFlight = true
+
 		let resolveAuthMessage!: (message: string) => void
 		let rejectAuthMessage!: (error: unknown) => void
 		const authMessagePromise = new Promise<string>((resolve, reject) => {
 			resolveAuthMessage = resolve
 			rejectAuthMessage = reject
 		})
+
+		// Expose completion so callers (e.g. loginNewAccount) can await the full
+		// flow rather than just the URL-open signal.
+		this._loginCompletion = new Promise<void>((resolve) => {
+			this._resolveLoginCompletion = resolve
+		})
+
+		// For "add-new-account", snapshot the outgoing session BEFORE opening
+		// the browser — even if the user abandons the new sign-in, the outgoing
+		// account has already been preserved in the switcher.
+		if (intentKind === "add-new-account" && this._clineAuthInfo?.userInfo?.id) {
+			this.snapshotWithProfile(this._clineAuthInfo)
+		}
+
+		const intent: ClineLoginIntent = {
+			kind: intentKind,
+			nonce: newLoginNonce(),
+			startedAtMs: Date.now(),
+			outgoingAccountId: this._clineAuthInfo?.userInfo?.id,
+		}
+		this._pendingLoginIntent = intent
 
 		void (async () => {
 			try {
@@ -596,39 +721,82 @@ export class AuthService {
 					}),
 				})
 
-				// Convert and persist to providers.json
+				const finalIntent = this._pendingLoginIntent
 				const authInfo = await this.credentialsToAuthInfo(credentials, "cline")
-				this._clineAuthInfo = authInfo
-				this._authenticated = true
 
-				writeClineCredentials({
-					accessToken: credentials.access,
-					refreshToken: credentials.refresh,
-					expiresAt: credentials.expires,
-					accountId: authInfo.userInfo.id || credentials.accountId,
-					metadata: credentials.metadata,
-					sessionStartedAtMs: authInfo.startedAt,
-				})
+				if (finalIntent?.kind === "add-new-account") {
+					// Route into isolated storage; do NOT touch the active session.
+					// snapshotCurrentClineAccount upserts by the account id, so a
+					// re-auth of the outgoing account refreshes its tokens in place
+					// while a new account gets its own saved-account-* slot.
+					this.snapshotWithProfile(authInfo)
+					// If the brand-new account's profile just came back, persist any
+					// snapshot that was deferred while its email was unresolved.
+					await this.flushDeferredSnapshots()
+					// Refresh auth status so the switcher dropdown reflects the newly
+					// added account without changing the active identity.
+					await this.sendAuthStatusUpdate()
+				} else {
+					// Standard login — the tokens become the active session.
+					this._clineAuthInfo = authInfo
+					this._authenticated = true
 
-				// Set before pushing state so the same update moves the webview
-				// from the welcome view to chat.
-				this.markWelcomeViewCompleted()
+					writeClineCredentials({
+						accessToken: credentials.access,
+						refreshToken: credentials.refresh,
+						expiresAt: credentials.expires,
+						accountId: authInfo.userInfo.id || credentials.accountId,
+						metadata: credentials.metadata,
+						sessionStartedAtMs: authInfo.startedAt,
+					})
 
-				// Push auth state update
-				await this.sendAuthStatusUpdate()
+					// Set before pushing state so the same update moves the webview
+					// from the welcome view to chat.
+					this.markWelcomeViewCompleted()
 
-				// Notify BannerService of auth change (mirrors classic AuthService)
-				BannerService.onAuthUpdate(authInfo.userInfo?.id || null).catch((error) => {
-					Logger.error("[SdkAuthService] Banner update failed after login", error)
-				})
+					// Push auth state update
+					await this.sendAuthStatusUpdate()
+
+					// Notify BannerService of auth change (mirrors classic AuthService)
+					BannerService.onAuthUpdate(authInfo.userInfo?.id || null).catch((error) => {
+						Logger.error("[SdkAuthService] Banner update failed after login", error)
+					})
+				}
 			} catch (error) {
 				rejectAuthMessage(error)
 				Logger.error("[SdkAuthService] Cline OAuth login failed:", error)
+			} finally {
+				this._loginInFlight = false
+				this._pendingLoginIntent = null
+				this._resolveLoginCompletion?.()
+				this._resolveLoginCompletion = null
+				this._loginCompletion = null
 			}
 		})()
 
 		const { String: ProtoString } = await import("@shared/proto/cline/common")
 		return ProtoString.create({ value: await authMessagePromise })
+	}
+
+	/**
+	 * Start an "add new account" login for the Quick Account Switcher.
+	 *
+	 * Unlike a standard {@link accountLoginClicked}, this resolves only after the
+	 * full browser flow completes, so the webview can refresh the switcher and
+	 * immediately show the newly added account. The active session is preserved.
+	 */
+	async loginNewAccount(): Promise<String> {
+		const result = await this.createAuthRequest({ intent: "add-new-account" })
+		// Wait for the continuation (which holds the intent routing) to settle.
+		if (this._loginCompletion) {
+			await this._loginCompletion
+		}
+		return result
+	}
+
+	/** Returns the currently tracked login intent, cleared once it settles. */
+	getPendingLoginIntent(): ClineLoginIntent | null {
+		return this._pendingLoginIntent
 	}
 
 	/**
@@ -867,9 +1035,23 @@ export class AuthService {
 	/**
 	 * Handle auth callback from URI handler.
 	 * This is called when the browser redirects back to the extension after OAuth.
+	 *
+	 * @param state Optional OAuth `state` from the redirect; when present it is
+	 *   validated against the tracked login intent (CSRF / replay protection).
 	 */
-	async handleAuthCallback(authorizationCode: string, provider: string): Promise<void> {
+	async handleAuthCallback(authorizationCode: string, provider: string, state?: string): Promise<void> {
 		try {
+			// Validate an optional state nonce against the in-flight login intent.
+			const pending = this._pendingLoginIntent
+			if (state) {
+				if (!pending || !isLoginIntentFresh(pending)) {
+					throw new Error("Stale or missing login intent — please start the sign-in again.")
+				}
+				if (pending.nonce !== state) {
+					throw new Error("Login state mismatch — please start the sign-in again.")
+				}
+			}
+
 			// Exchange the authorization code for tokens using the Cline API
 			const apiBaseUrl = ClineEnv.config().apiBaseUrl
 			const callbackUrl = await HostProvider.get().getCallbackUrl("/auth")
@@ -922,27 +1104,41 @@ export class AuthService {
 				startedAt: sessionStartedAtMs,
 			}
 
-			this._clineAuthInfo = authInfo
-			this._authenticated = true
+			// When the callback is the tail of a "+ Add new account" flow, route
+			// the new tokens into isolated storage instead of overwriting the
+			// active session.
+			if (pending?.kind === "add-new-account") {
+				// Snapshot the outgoing session first so its (possibly rotated)
+				// tokens aren't lost, then store the brand-new account.
+				if (this._clineAuthInfo?.userInfo?.id && this._clineAuthInfo.userInfo.id !== authInfo.userInfo.id) {
+					this.snapshotWithProfile(this._clineAuthInfo)
+				}
+				this.snapshotWithProfile(authInfo)
+				await this.flushDeferredSnapshots()
+				await this.sendAuthStatusUpdate()
+			} else {
+				this._clineAuthInfo = authInfo
+				this._authenticated = true
 
-			// Persist to providers.json
-			writeClineCredentials({
-				accessToken: tokenData.accessToken,
-				refreshToken: tokenData.refreshToken,
-				expiresAt: new Date(tokenData.expiresAt).getTime(),
-				accountId: authInfo.userInfo.id,
-				metadata: {
-					provider,
+				// Persist to providers.json
+				writeClineCredentials({
+					accessToken: tokenData.accessToken,
+					refreshToken: tokenData.refreshToken,
+					expiresAt: new Date(tokenData.expiresAt).getTime(),
+					accountId: authInfo.userInfo.id,
+					metadata: {
+						provider,
+						sessionStartedAtMs,
+						tokenType: tokenData.tokenType,
+						userInfo: tokenData.userInfo,
+					},
 					sessionStartedAtMs,
-					tokenType: tokenData.tokenType,
-					userInfo: tokenData.userInfo,
-				},
-				sessionStartedAtMs,
-			})
+				})
 
-			this.markWelcomeViewCompleted()
+				this.markWelcomeViewCompleted()
 
-			await this.sendAuthStatusUpdate()
+				await this.sendAuthStatusUpdate()
+			}
 		} catch (error) {
 			Logger.error("[SdkAuthService] Error handling auth callback:", error)
 			throw error
@@ -1044,9 +1240,15 @@ export class AuthService {
 				const userInfo = await this.fetchUserInfoFromApi(this._clineAuthInfo.idToken)
 				if (userInfo) {
 					this._clineAuthInfo.userInfo = userInfo
+					// Heal any saved snapshot that was written with a raw `usr-…`
+					// label before the profile email was available.
+					this.repairClineSnapshotLabel(userInfo.id ?? "", userInfo.email ?? "")
 				} else {
 					Logger.warn("[SdkAuthService] Could not fetch user info on restore — UI will show limited profile")
 				}
+				// Persist any snapshot deferred from a previous session while its
+				// email was unresolved.
+				await this.flushDeferredSnapshots()
 			}
 
 			await this.sendAuthStatusUpdate()
@@ -1196,5 +1398,251 @@ export class AuthService {
 	 */
 	async handleHicapCallback(code: string): Promise<void> {
 		this.setProviderApiKey("hicap", "hicapApiKey", code)
+	}
+
+	// ---- Quick Account Switcher ----
+
+	/** Maps key-based providers to their apiConfiguration key field. */
+	private static readonly PROVIDER_KEY_FIELDS: Record<string, string> = {
+		openrouter: "openRouterApiKey",
+		requesty: "requestyApiKey",
+		hicap: "hicapApiKey",
+	}
+
+	/**
+	 * Lists saved accounts with an `active` marker for the entry whose
+	 * credentials match the current session.
+	 */
+	listSavedAccountsWithActive(): (SavedAccountSnapshot & { active: boolean })[] {
+		// listSavedAccounts() already triggers the store migration, so the
+		// backing storage is canonical. Still dedupe defensively so the
+		// switcher never renders duplicate options regardless of storage state.
+		const accounts = listSavedAccounts()
+		const currentAccountId = this._clineAuthInfo?.userInfo?.id
+		const currentProvider = this._clineAuthInfo?.provider
+
+		const byIdentity = new Map<string, SavedAccountSnapshot & { active: boolean }>()
+		for (const account of accounts) {
+			const key =
+				account.provider === "cline"
+					? `cline:${account.clineCredentials?.accountId || account.email}`
+					: `key:${account.provider}:${account.apiKeyField}`
+			const active =
+				account.provider === "cline"
+					? account.provider === currentProvider && account.clineCredentials?.accountId === currentAccountId
+					: false
+			const labelled = { ...account, active }
+			const existing = byIdentity.get(key)
+			if (
+				!existing ||
+				// Prefer the active entry, then the most recently switched one.
+				(active && !existing.active) ||
+				(!existing.active && !active && (account.lastSwitchedAtMs ?? 0) > (existing.lastSwitchedAtMs ?? 0))
+			) {
+				byIdentity.set(key, labelled)
+			}
+		}
+		return [...byIdentity.values()]
+	}
+
+	/**
+	 * Returns true when the auth service has a valid, active local session.
+	 * Used by PanelConfigRegistry.ensureCreated() to decide whether to pin a
+	 * new parallel panel to the currently active saved account (making it
+	 * independent from the sidebar) or leave it unpinned (follow-global default).
+	 */
+	isAuthenticated(): boolean {
+		return this._authenticated
+	}
+
+	/**
+	 * Returns the saved-account snapshot id of the entry whose credentials
+	 * match the current active session, or undefined when none is active.
+	 * Used by PanelConfigRegistry.ensureCreated() to seed a new parallel
+	 * panel's account pin at creation time so the panel is independent from
+	 * the sidebar and from other panels.
+	 */
+	currentSavedAccountId(): string | undefined {
+		const active = this.listSavedAccountsWithActive().find((a) => a.active)
+		return active?.id
+	}
+
+	/**
+	 * Snapshots the currently active session as a saved account. Works for
+	 * Cline platform sessions (full OAuth credential snapshot) and for
+	 * key-based providers (API key snapshot).
+	 */
+	async addCurrentAccountAsSaved(label?: string): Promise<SavedAccountSnapshot | null> {
+		if (this._clineAuthInfo?.idToken && this._clineAuthInfo.userInfo?.id) {
+			const snapshot = this.snapshotWithProfile(this._clineAuthInfo, label)
+			if (snapshot) {
+				sdkDebug(`[SdkAuthService] addCurrentAccountAsSaved: snapshotted cline account ${snapshot.id}`)
+				return snapshot
+			}
+			// A cline session is active but its email isn't resolved yet; the
+			// snapshot is deferred. Do NOT fall through to the key-based branch.
+			sdkDebug("[SdkAuthService] addCurrentAccountAsSaved: cline snapshot deferred until email resolves")
+			return null
+		}
+
+		// Fall back to key-based providers: snapshot the active provider's
+		// API key from the api configuration, if one is set.
+		try {
+			const stateManager = StateManager.get()
+			const apiConfiguration = stateManager.getApiConfiguration()
+			const provider = apiConfiguration.planModeApiProvider
+			const keyField = provider ? AuthService.PROVIDER_KEY_FIELDS[provider as string] : undefined
+			const apiKey = keyField ? (apiConfiguration as Record<string, unknown>)[keyField] : undefined
+			if (provider && keyField && typeof apiKey === "string" && apiKey) {
+				return saveSavedAccount({
+					// Deterministic slot derived from (provider, field) so
+					// re-saving the same key never creates a duplicate entry.
+					id: deterministicIdForProviderKey(provider as string, keyField),
+					label: label || `${provider} account`,
+					email: "",
+					provider: provider as string,
+					apiKey,
+					apiKeyField: keyField,
+				})
+			}
+		} catch (error) {
+			Logger.error("[SdkAuthService] addCurrentAccountAsSaved: failed to snapshot provider key:", error)
+		}
+		return null
+	}
+
+	/**
+	 * Switches the active session to a saved account. For Cline accounts this
+	 * snapshots the outgoing session back into its own slot first, validates
+	 * the incoming credentials (refreshing if needed) *before* swapping so the
+	 * active session is never left mid-swap, then swaps the OAuth credentials
+	 * in providers.json and re-resolves user info. For key-based providers it
+	 * writes the API key into the api configuration. Broadcasts an auth status
+	 * update either way so the webview (balance, orgs, model availability)
+	 * refreshes immediately.
+	 *
+	 * If the incoming credentials are rejected by the Cline API, the account is
+	 * flagged `needsReauth` and a ReauthRequiredError is thrown — the account
+	 * stays in the switcher and the active session is left intact.
+	 */
+	async switchToSavedAccount(accountId: string): Promise<void> {
+		if (this._loginInFlight) {
+			throw new Error("Cannot switch accounts while a sign-in is in progress.")
+		}
+		const snapshot = getSavedAccount(accountId)
+		if (!snapshot) {
+			throw new Error(`Saved account not found: ${accountId}`)
+		}
+
+		if (snapshot.clineCredentials) {
+			const creds = snapshot.clineCredentials
+
+			// 1. Persist the OUTGOING session back to its own slot first. If the
+			//    outgoing account was active, its tokens may have rotated while
+			//    it was the active session — re-snapshotting before we swap away
+			//    keeps the stored refresh token fresh. Non-destructive when
+			//    there's no active session or we're already on this account.
+			const outgoing = this._clineAuthInfo
+			const outgoingId = outgoing?.userInfo?.id
+			if (outgoing && outgoingId && outgoingId !== creds.accountId) {
+				this.snapshotWithProfile(outgoing)
+			}
+
+			// 2. Validate the incoming credentials BEFORE clobbering the active
+			//    slot. forceRefresh forces a token refresh when the stored
+			//    access token is expired; getValidClineCredentials returns null
+			//    when the refresh token is missing/revoked.
+			const candidateAuthInfo: ClineAuthInfo = {
+				idToken: creds.accessToken,
+				refreshToken: creds.refreshToken,
+				expiresAt: creds.expiresAt ? creds.expiresAt / 1000 : undefined,
+				userInfo: {
+					id: creds.accountId ?? "",
+					email: snapshot.email,
+					displayName: snapshot.label,
+					organizations: [],
+				},
+				provider: "cline",
+			}
+			let validated: OAuthCredentials | null = null
+			try {
+				validated = await this.resolveValidClineCredentials(candidateAuthInfo, { forceRefresh: true })
+			} catch (error) {
+				// Transient validation failure (e.g. network); fall through and
+				// attempt the switch with the stored tokens rather than failing.
+				Logger.warn("[SdkAuthService] switchToSavedAccount: credential validation threw; using stored tokens", error)
+			}
+			if (!validated || !validated.access) {
+				// Rejected credentials — flag for re-auth but KEEP the account so
+				// the user can re-login. Active session is untouched here.
+				updateSavedAccountMetadata(accountId, { needsReauth: true })
+				await this.sendAuthStatusUpdate()
+				throw new ReauthRequiredError(snapshot)
+			}
+
+			// 3. Use the validated (possibly refreshed) token set.
+			const accessToken = validated.access
+			const refreshToken = validated.refresh || creds.refreshToken
+			const expiresAtMs = validated.expires || creds.expiresAt
+
+			// 4. Swap active credentials into providers.json.
+			writeClineCredentials({
+				accessToken,
+				refreshToken,
+				expiresAt: expiresAtMs,
+				accountId: creds.accountId,
+			})
+			// Re-resolve user info; fall back to the snapshot's stored identity
+			// when the API is unreachable (the token itself remains usable).
+			const userInfo = (await this.fetchUserInfoFromApi(accessToken)) ?? {
+				id: creds.accountId ?? "",
+				email: snapshot.email,
+				displayName: snapshot.label,
+				organizations: [],
+			}
+			// Heal a stale `usr-…` label on the freshly switched account and
+			// persist any snapshot deferred during sign-in while its email was
+			// unresolved.
+			this.repairClineSnapshotLabel(userInfo.id ?? "", userInfo.email ?? "")
+			await this.flushDeferredSnapshots()
+
+			// 5. Swap the in-memory identity used by lower-level services.
+			this._clineAuthInfo = {
+				idToken: accessToken,
+				refreshToken,
+				expiresAt: expiresAtMs ? expiresAtMs / 1000 : undefined,
+				userInfo,
+				provider: "cline",
+				startedAt: Date.now(),
+			}
+			this._authenticated = true
+
+			// Persist the (possibly refreshed) tokens back into the snapshot so
+			// future switches start from the freshest creds, and clear the flag.
+			saveSavedAccount({ ...snapshot, clineCredentials: { ...creds, accessToken, refreshToken, expiresAt: expiresAtMs } })
+			updateSavedAccountMetadata(accountId, { needsReauth: false, lastSwitchedAtMs: Date.now() })
+		} else if (snapshot.apiKey && snapshot.apiKeyField) {
+			this.setProviderApiKey(snapshot.provider as ApiProvider, snapshot.apiKeyField, snapshot.apiKey)
+			// Key switches don't change the cline identity — only the API
+			// configuration, which postStateToWebview pushes to the webview.
+			updateSavedAccountMetadata(accountId, { needsReauth: false, lastSwitchedAtMs: Date.now() })
+		} else {
+			throw new Error(`Saved account ${accountId} has no usable credentials`)
+		}
+
+		sdkDebug(`[SdkAuthService] switchToSavedAccount: switched to ${accountId} (${snapshot.provider})`)
+		await this.sendAuthStatusUpdate()
+		BannerService.onAuthUpdate(this._clineAuthInfo?.userInfo?.id || null).catch((error) => {
+			Logger.error("[SdkAuthService] Banner update failed after switching account", error)
+		})
+	}
+
+	/** Removes a saved account from the store. */
+	async removeSavedAccountById(accountId: string): Promise<boolean> {
+		const removed = removeSavedAccount(accountId)
+		if (removed) {
+			sdkDebug(`[SdkAuthService] removeSavedAccountById: removed ${accountId}`)
+		}
+		return removed
 	}
 }
