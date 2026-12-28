@@ -7,8 +7,7 @@ Phantom is a personal, experimental modification of [Cline](https://github.com/c
 1. **Saved multi-account switching** — keep local snapshots of several accounts and switch the active account without a full logout/login cycle.
 2. **Parallel task windows** — open detached task panels with their own provider/model configuration, account pin, and controller-scoped state.
 
-> **Project status: discontinued / archived.**
-> This was a one-off portfolio experiment, not a product. It is not maintained, not synchronized with upstream Cline, and does not promise compatibility with future VS Code or Cline releases. No support or ongoing fixes are provided. It is not production-ready.
+> **Project status: discontinued / archived.** This was a one-off portfolio experiment, not a product. It is not maintained, not synchronized with upstream Cline, and does not promise compatibility with future VS Code or Cline releases. No support or ongoing fixes are provided. It is not production-ready.
 
 > [!WARNING]
 > **Cline account service wind-down.** Upstream Cline has announced that new account sign-ups and purchases closed on **2026-12-16**, and existing Cline sign-in, the account dashboard, credits, and ClinePass are scheduled to stop working on **2027-01-15**; account data is scheduled for deletion by **2027-02-12**. Phantom is pinned to Cline `4.1.17` and does not include upstream's later wind-down warnings or provider-removal handling. The multi-account feature is built primarily around Cline accounts, so after the cutoff that flow will no longer be useful. Use your own provider API keys if experimenting with the inherited agent.
@@ -17,13 +16,13 @@ Phantom is a personal, experimental modification of [Cline](https://github.com/c
 
 ## Relationship with Cline
 
-Phantom is a snapshot of the open-source Cline codebase with one custom commit on top.
+Phantom is a snapshot of the open-source Cline codebase with one custom feature commit on top, followed by documentation-only archival commits.
 
-| | |
-|---|---|
+| Item | Detail |
+| --- | --- |
 | **Upstream project** | [Cline](https://github.com/cline/cline) (`cline/cline`) |
 | **Upstream base** | `4.1.17`, commit `dac3b35ba485dbab3b5a73aca239b0d07ce071cf` (2026-09-04) |
-| **Custom commit** | `ca9962695b89027157afcc7127a37aba5f2285ca` — `feat(core):add parallel instances and easy account switch` (2026-11-07) |
+| **Custom feature commit** | `ca9962695b89027157afcc7127a37aba5f2285ca` — `feat(core):add parallel instances and easy account switch` (2026-11-07) |
 | **License** | Apache License 2.0, with original Cline copyright notices preserved (`LICENSE`, `apps/vscode/LICENSE`) |
 | **Relationship** | Independent personal modification. **Not** an official Cline product, fork release, or endorsed project. |
 
@@ -49,13 +48,13 @@ The custom commit therefore explores local account snapshots and detached task p
 ## What was implemented
 
 | Area | Status | Summary |
-|---|---|---|
+| --- | --- | --- |
 | **Quick account switcher** | Implemented for Cline OAuth accounts; partial for API-key providers | Saved account snapshots in `providers.json`, deterministic account IDs, add-account OAuth flow, validated switching, re-auth marking, account dropdown UI. |
 | **Parallel task windows** | Experimental core working; incomplete edge cases | Detached VS Code `WebviewPanel` windows with per-panel controller, in-memory configuration overlay, saved-account pinning, per-session credential injection, and controller-scoped state delivery. |
 | **Task terminal shell setting** | Supporting / unrelated change | Added `cline.terminal.shellPath` (default `/bin/bash` on non-Windows) and task-terminal plumbing. Not part of the account/parallel design; left documented as a separate change. |
 | **Branding / metadata changes** | Incidental and partial | Changed some UI and walkthrough strings to Phantom and added the `New Parallel Task` command/menu entry. Many Cline strings and identifiers remain. |
 | **Tests** | Added and passing in a temporary clone | New tests for saved accounts, auth switching, panel configuration, and modified shell/URI tests. See [Testing and validation](#testing-and-validation). |
-| **Archival cleanup** | Done | Rewrote this README; removed the accidental temporary helper script `_fix_panel_config.py` from the working tree. |
+| **Archival cleanup** | Done | Rewrote this README, added archival notices to `SECURITY.md` and `CONTRIBUTING.md`, and removed the accidental temporary helper script `_fix_panel_config.py` from the repository. |
 
 ---
 
@@ -130,9 +129,9 @@ sequenceDiagram
     Auth->>Auth: Create login intent (add-new-account, nonce)
     Auth-->>User: Browser/device OAuth flow
     User->>Auth: Complete sign-in
-    Auth->>Auth: Validate intent/state; resolve profile email
-    Auth->>Store: Save saved-account-<id>
-    Auth-->>UI: Auth status update; refresh list
+    Auth->>Auth: Validate intent/state, resolve profile email
+    Auth->>Store: Save saved-account-{id}
+    Auth-->>UI: Auth status update, refresh list
 
     Note over User,Store: Switch saved account
     User->>UI: Select saved account
@@ -144,7 +143,7 @@ sequenceDiagram
         Auth->>Store: Mark needsReauth
         Auth-->>UI: ReauthRequiredError (active session untouched)
     else Credentials valid
-        Auth->>Store: Write active credentials; refresh snapshot
+        Auth->>Store: Write active credentials, refresh snapshot
         Auth-->>UI: Auth status update
     end
 ```
@@ -239,7 +238,7 @@ flowchart LR
     Overlay -->|merge over global| State
     P1 -->|pinned Cline token| Session
     P2 -->|pinned Cline token| Session
-    P1 -->|global account switch only from sidebar| Auth
+    Sidebar -->|global account switch| Auth
     Auth -->|snapshots| State
     State --> Session
     P1 -->|state update| P1
@@ -289,7 +288,7 @@ These are supporting or incidental changes from the same commit, not headline fe
 The implementation did not replace Cline's agent runtime. It worked by fitting into seams that already existed:
 
 | Existing abstraction | How the custom work used it |
-|---|---|
+| --- | --- |
 | **`providers.json` + `ProviderSettingsManager`** | Served as a single credential source of truth. Saved accounts became additional provider entries, so snapshot reads/writes, migration, and permissions reuse the existing store rather than a parallel secret format. Deterministic keys make re-snapshotting idempotent. |
 | **`AuthService` singleton** | Already owned Cline login, refresh, user info, and token writes. Extending it kept account validation and post-switch UI refreshes consistent with the inherited auth flow. |
 | **`WebviewProvider` / `VscodeWebviewProvider`** | Already abstracted message handling and webview assets. Adding a `WebviewPanel` path and `registerAsInstance=false` preserved the sidebar singleton while allowing detached providers. |
@@ -317,7 +316,7 @@ These choices also explain the trade-offs: in-memory overlays are intentionally 
 - **Key-based account gaps:** only `openrouter`, `requesty`, and `hicap`; no active marker for key accounts; parallel key pinning does not inject the key; no remove-account UI.
 - **Panel gaps:** no per-panel token refresh; panels created before a saved account exists stay unpinned; active marker in a panel reflects the global session; overlay fields remain pinned until panel disposal; some panel window titles still say Cline.
 - **Not production-hardened:** no end-to-end test suite for live OAuth switches or two concurrent authenticated panels was run during archival; the inherited CI is incompatible with the custom lockfile version and repository Actions are intentionally disabled.
-- **Inherited `SECURITY.md`:** still points to upstream Cline's Bugcrowd program/email and does not describe this archived fork's support status. Do not use it to report issues for Phantom.
+- **Security policy:** `SECURITY.md` documents that Phantom is archived and not covered by Cline's official security support or vulnerability disclosure program; no active security maintenance or response commitment is provided.
 - **Inherited third-party/bundled notices:** the pinned tree has no consolidated third-party notice file; if anyone distributes built extension bundles, they should generate and include required dependency/runtime notices for the Apache-2.0 distribution.
 
 ---
@@ -325,7 +324,7 @@ These choices also explain the trade-offs: in-memory overlays are intentionally 
 ## Technology and architecture
 
 | Layer | Technology |
-|---|---|
+| --- | --- |
 | Language / runtime | TypeScript, Node.js, Bun workspaces |
 | Extension host | VS Code Extension API (`WebviewView`, `WebviewPanel`, commands, configuration) |
 | Webview UI | React, Tailwind-style utility classes, `@vscode/webview-ui-toolkit` |
@@ -337,7 +336,7 @@ These choices also explain the trade-offs: in-memory overlays are intentionally 
 ### Key custom files
 
 | File | Role |
-|---|---|
+| --- | --- |
 | `apps/vscode/proto/cline/account.proto` | Saved-account message and RPC additions |
 | `apps/vscode/src/sdk/saved-accounts.ts` | Snapshot storage, deterministic IDs, migration/dedup, removal |
 | `apps/vscode/src/sdk/auth-service.ts` | Login intents, navigating add-account flow, validated switching, re-auth |
@@ -367,7 +366,7 @@ These choices also explain the trade-offs: in-memory overlays are intentionally 
 Validation was performed in a temporary clone outside the working repository so the repository stayed clean. The temp clone used Bun `1.4.2`; dependency install with lifecycle scripts skipped (`--ignore-scripts`), SDK build, protobuf generation, and Storybook production build all succeeded there. (`grpc-tools` needed a local `protoc` symlink in that environment.)
 
 | Test file | Runner | Result |
-|---|---|---|
+| --- | --- | --- |
 | `apps/vscode/src/sdk/saved-accounts.test.ts` | Vitest | Passed (with auth-service suite: **60 passed** across 2 files) |
 | `apps/vscode/src/sdk/auth-service.test.ts` | Vitest | Passed (included in the 60 above) |
 | `apps/vscode/src/sdk/panel-config.test.ts` | Bun test | **9 passed** |

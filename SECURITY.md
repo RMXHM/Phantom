@@ -1,25 +1,22 @@
 # Security Policy
 
-## Supported Versions
+## Project Status
 
-We actively patch only the most recent minor release of Cline. Older versions receive fixes at our discretion.
+**Phantom is discontinued and archived.** It is an independent personal modification of [Cline](https://github.com/cline/cline), not an official Cline project.
+
+## Security Support
+
+- Phantom is **not** covered by Cline's official security support or vulnerability disclosure program.
+- No active security maintenance, patch commitment, or vulnerability response commitment is provided for Phantom.
+- Users should not assume that upstream Cline's security policy, advisories, or fixes apply to Phantom.
+- As an archived project, Phantom may contain known or unknown vulnerabilities that will not be fixed.
 
 ## Reporting a Vulnerability
 
-We appreciate your efforts to responsibly disclose your findings and will make every effort to acknowledge your contributions.
+There is no dedicated security contact or disclosure channel for Phantom, and no response is guaranteed. Do not rely on Phantom for production or sensitive use.
 
-To report a security issue, please submit your report through our [Bugcrowd Vulnerability Disclosure Program](https://bugcrowd.com/engagements/clinebot-vdp-ess). Bugcrowd will manage communication and triage on our behalf.
+If you believe you have found a vulnerability in upstream Cline itself, follow the upstream Cline project's own security policy and reporting channels in the [Cline repository](https://github.com/cline/cline/security/policy).
 
-When reporting, please include:
+## Licensing
 
-- A short summary of the issue
-- Steps to reproduce or a proof of concept
-- Any logs, stack traces, or screenshots that might help us understand the problem
-
-Please keep the details private until a resolution has been reached.
-
-## Escalation
-
-If you are unable to submit through Bugcrowd, you may send an email to security@cline.bot.
-
-Thank you for helping us keep Cline users safe.
+Phantom retains the upstream Apache License 2.0 and the original Cline copyright and license notices. See `LICENSE` and `apps/vscode/LICENSE`.
